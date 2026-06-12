@@ -1,0 +1,1118 @@
+Everthing in this document follows standard procedure from the Seurat Vignettes unless specified otherways. The same goes for the defaults in arguments. 
+# Library Loading and setting maxSize options
+```{r}
+base::library(Seurat)
+base::library(Signac)
+base::library(dplyr)
+base::library(patchwork)
+base::library(cowplot)
+base::library(ggplot2)
+options(future.globals.maxSize = 50 * 1024^3)
+```
+
+# Data Setup
+## Data Loading
+I have chosen to load all files at once, since they are relatively small in size, and then it will be easier to integrate them. 
+```{r}
+Pla_Camb <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/Pla_Camb9518737/", #To define data directory
+  filename = "filtered_feature_bc_matrix.h5", #Leading to correct feature_bc_matrix.h5
+  slice = "slice1", #Setting the "slice" to slice1, since we have no other slices. Correcting naming of slice is required
+)
+
+WS_64 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101764/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice3", 
+)
+WS_65 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101765/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice4", 
+)
+WS_66 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101766/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice5", 
+)
+WS_67 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101767/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice6", 
+)
+
+# Loading the multiome reference as a Seurat Object
+reference <- base::readRDS("./data/labels_multi.rds") 
+```
+
+# Pre-processing
+## Normalizing data and finding variable features function
+I was easier to make a function for the pre-processing in order to change simple things, when i wanted to "re pre-process" everything 
+```{r}
+pre_processing <- function(x){
+
+x <- NormalizeData(
+  x,
+  normalization.method = "LogNormalize",
+  scale.factor = 10000, # This is a default scaling factor, but i am not really sure if i should change it to something else. 
+  verbose = FALSE
+)
+
+x <- FindVariableFeatures(
+  x,
+  selection.method = "vst",
+  loess.span = 0.3, # Controls how locally the mean-variance curve is fit across genes. Chosen as a good middle ground between the global and local fitting. 
+  clip.max = "auto", # Auto is chosen, rather than a specific value
+  num.bin = 20,
+  binning.method = "equal_width",
+  verbose = FALSE,
+  nfeatures = 2000 # 2000 Features are specifically chosen, both beacause, that is the amount of features used in the Stuart et al. article and more genes seem better in integration, since we want as many anchoring points as possible, for the best integration. Furthermore, it is always possible to filter out non important anchors later, rather than "not giving them a chance". 
+)
+
+return(x)
+}
+```
+
+
+Doing pre-processing on all the data at once
+```{r}
+Pla_Camb <- pre_processing(Pla_Camb)
+WS_64 <- pre_processing(WS_64)
+WS_65 <- pre_processing(WS_65)
+WS_66 <- pre_processing(WS_66)
+WS_67 <- pre_processing(WS_67)
+```
+
+Checking how well the variable features fit with a plot. It would be a good idea to showcase all of them, in order to show that all of them look good, together, with how many genes are filtered off, and if that changes for the different samples. 
+```{r}
+VFP_WS_64 <- VariableFeaturePlot(
+  WS_64,
+  cols = c("black", "red"),
+  pt.size = 1,
+  log = NULL,
+  assay = "Spatial",
+  raster = NULL,
+  raster.dpi = c(512, 512)
+)
+VFP_WS_64
+```
+
+# Integration
+## p13 Sample integration
+It is very usefull for all the visium samples to be integrated with eachother, so it's easier to compare to the reference, when doing the second integration. 
+
+### Selecting integration Features
+```{r}
+integration_features_p13 <- Seurat::SelectIntegrationFeatures(
+  object.list = list(
+    Pla_Camb, 
+    WS_64, 
+    WS_65, 
+    WS_66, 
+    WS_67 
+    ),
+  nfeatures = 2000, # 2000 was chosen since that is also what they did in Stuart 2019
+  assay = c(
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial" 
+    ),
+  verbose = TRUE,
+)
+```
+
+### Finding integration anchors:
+```{r}
+integration_anchors_p13 <- Seurat::FindIntegrationAnchors(
+  object.list = list(
+    Pla_Camb, 
+    WS_64, 
+    WS_65, 
+    WS_66, 
+    WS_67
+    ),
+  assay = c(
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial"
+    ),
+  reference = NULL, # Non of the samples should be treated as the reference, since they should all weigh the same in the integration 
+  anchor.features = integration_features_p13, # The same amount of features in the integration anchors were picked, as in the variable features. 
+  scale = TRUE, # This should only be set to false, if previous scaling was already done, which it was not. 
+  normalization.method = "LogNormalize",
+  sct.clip.range = NULL,
+  reduction = "cca",
+  l2.norm = TRUE, # After CCA projection, each cell's embedding vector is L2-normalised scaled so that all vectors have length 1. Need a proper source for this. 
+  dims = 1:30,  
+  k.anchor = 5, 
+  k.filter = 200,
+  k.score = 30,
+  max.features = 200,
+  nn.method = "annoy",
+  n.trees = 50,
+  eps = 0, 
+  verbose = TRUE #Verbose is chosen, so i can see the progress :)
+)
+```
+
+### Integrating the data
+```{r}
+p_13_combined_samples <- Seurat::IntegrateData(
+  integration_anchors_p13,
+  new.assay.name = "integrated",
+  normalization.method = "LogNormalize",
+  dims = 1:30,
+  k.weight = 100,
+  weight.reduction = NULL,
+  sd.weight = 1,
+  sample.tree = NULL, # This could be specified, by merging the same donors first, but i have decided not to change the default, because Seurat orders them based on the similarity between the slides. 
+  preserve.order = FALSE,
+  eps = 0,
+  verbose = TRUE
+)
+```
+
+
+# Mapping
+## p13 samples mapping
+
+```{r}
+Seurat::DefaultAssay(p_13_combined_samples) <- "integrated"
+```
+First we create the Transfer Anchors themeselves
+```{r}
+transfer_anchors <- Seurat::FindTransferAnchors(
+  reference = reference,
+  query = p_13_combined_samples,
+  normalization.method = "LogNormalize",
+  reference.assay = "RNA",
+  reference.neighbors = "weighted.nn",
+  query.assay = "integrated",
+  reduction = "pcaproject",
+  project.query = FALSE,
+  features = NULL,
+  scale = TRUE,
+  npcs = 30,
+  l2.norm = TRUE,
+  dims = 1:30,
+  k.anchor = 10,
+  k.filter = NA,
+  k.score = 10,
+  max.features = 2000,
+  nn.method = "annoy",
+  n.trees = 50,
+  eps = 0,
+  approx.pca = TRUE,
+  mapping.score.k = ,
+  verbose = TRUE
+)
+```
+
+Extract and ensure correct matrix format, since it did not work in the other way. I have to force it to be a clear sparse dgCMatrix
+
+It was specifically a Gemini idea to split the data transfer up into bits. 
+```{r}
+rna_matrix <- Seurat::GetAssayData(reference, assay = "RNA", layer = "data")
+rna_matrix <- methods::as(rna_matrix, "dgCMatrix")  
+
+gene_predictions <- Seurat::TransferData(
+  anchorset = transfer_anchors,
+  refdata = rna_matrix,
+  dims = 1:30,
+  weight.reduction = "pcaproject"
+)
+```
+
+```{r}
+label_predictions <- Seurat::TransferData(
+  anchorset = transfer_anchors,
+  refdata = reference@meta.data$predicted.id,
+  dims = 1:30, 
+  reference = reference, 
+  query = p_13_combined_samples, 
+  query.assay = "integrated", 
+  weight.reduction = "pcaproject"
+)
+```
+
+
+```{r}
+p_13_combined_samples <- Seurat::AddMetaData(
+  object = p_13_combined_samples,
+  metadata = label_predictions@meta.data[, c("predicted.id", "predicted.id.score")]
+)
+
+p_13_combined_samples[["predicted_RNA"]] <- Seurat::CreateAssayObject(
+  data = Seurat::GetAssayData(gene_predictions, layer = "data")
+)
+```
+
+
+# Data checkpoint
+## Saving data
+#```{r}
+saveRDS(p_13_combined_samples, file = "p_13_combined_samples.rds")
+saveRDS(integration_anchors_p13, file = "integration_anchors_p13.rds")
+saveRDS(transfer_anchors, file = "p_13_transfer_anchors.rds")
+save(integration_features_p13, file = "p_13_integration_features.txt")
+#```
+
+## Data Loading
+```{r}
+combined_samples <- base::readRDS("/maps/projects/tgrlab/people/klt385/PUK/code/outputs/p13_sample_output/p_13_combined_samples.rds")
+integration_anchors <- base::readRDS("/maps/projects/tgrlab/people/klt385/PUK/code/outputs/p13_sample_output/integration_anchors_p13.rds")
+transfer_anchors <- base::readRDS("/maps/projects/tgrlab/people/klt385/PUK/code/outputs/p13_sample_output/p_13_transfer_anchors.rds")
+reference <- base::readRDS("/maps/projects/tgrlab/people/klt385/PUK/data/labels_multi.rds") 
+```
+
+# Dim Reduction analysis
+## UMAP
+
+```{r}
+combined_samples <- Seurat::ScaleData(combined_samples)
+combined_samples<- Seurat::RunPCA(combined_samples, assay = "Spatial", verbose = TRUE)
+combined_samples <- Seurat::FindNeighbors(combined_samples, reduction = "pca", dims = 1:30)
+combined_samples <- Seurat::FindClusters(combined_samples, verbose = TRUE)
+combined_samples <- Seurat::RunUMAP(combined_samples, reduction = "pca", dims = 1:30, verbose = TRUE)
+```
+
+```{r}
+# Build DimPlot with ggplot theme applied
+pl1 <- DimPlot(
+    combined_samples, 
+    label = TRUE, label.size = 4,
+    repel = TRUE,
+    pt.size  = 0.4
+  ) +
+  labs(
+    title    = "Integrated samples — UMAP and spatial layout - p13 Donor",
+    subtitle = "Coloured by UMAP cluster",
+    x        = "UMAP 1",
+    y        = "UMAP 2",
+    colour   = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 18),
+    plot.subtitle      = element_text(colour = "grey40", size = 14),
+    panel.grid.major   = element_line(colour = "grey92", linewidth = 0.3),
+    legend.position    = "bottom",
+    legend.text        = element_text(size = 9)
+  ) + NoLegend()
+
+# Build SpatialDimPlot — title blank, shares legend logic
+pl2 <- SpatialDimPlot(
+    combined_samples,
+    pt.size.factor = 1.5, images = "slice4",
+    label = TRUE, 
+    repel = TRUE, label.size = 5
+  ) +
+  labs(
+    title    = NULL,
+    subtitle = NULL,
+    fill     = NULL
+  ) +
+  theme(
+    plot.margin     = margin(0, 0, 0, 12),
+    legend.position = "none"   # legend carried by left panel only
+  )
+
+# Combine with patchwork
+pl3 <- pl1 + pl2 +
+  plot_layout(widths = c(1, 1.4))  # spatial panel slightly wider for tissue shape
+ggplot2::ggsave("p13_Donor_umap.png", plot = pl3, width = 8, height = 5, dpi = 300, units = "in")
+```
+
+# Results
+## Preliminary expressiong analaysis
+
+```{r}
+p1 <- Seurat::SpatialFeaturePlot(
+  combined_samples, 
+  features = "nCount_Spatial", 
+  images = "slice4",
+  alpha = (c(0.3, 1))
+) + theme(legend.position = "right") + ggtitle("Slice 4 Gene Counts")
+ggplot2::ggsave("slice_4_gene_counts.png", plot = p1, width = 8, height = 8, dpi = 300, units = "in")
+p1
+```
+
+```{r}
+p1 <- Seurat::SpatialFeaturePlot(
+    combined_samples,
+    features = "nCount_Spatial",
+    images   = "slice4",
+  ) +
+  labs(
+    title    = "Actual Spatial Feature Counts",
+    subtitle = "p13 Donor — slice4",
+    colour   = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 18),
+    plot.subtitle    = element_text(colour = "grey40", size = 15),
+    panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+    legend.position  = "right",
+    legend.text      = element_text(size = 9)
+  ) + guides(colour = guide_legend(override.aes = list(size = 3), ncol = 3))
+
+# Combine
+p1
+ggsave("p13_Donor_gene_count.png", plot = p1, width = 8, height = 8, dpi = 300, units = "in")
+```
+
+## Expression predicted
+### Predicted expression vs. actual expression with 4 genes. WARNING this plot is made with gemini, but modified by author. Be cautious in use. 
+```{r}
+genes <- c("CYP19A1", "GATA3", "TP63", "ITGA1")
+
+# --- Helper to strip legends from individual plots ---
+strip_legend <- function(p) p & theme(legend.position = "none")
+
+# --- Generate plots ---
+actual_plots <- lapply(genes, function(gene) {
+  DefaultAssay(combined_samples) <- "Spatial"
+  SpatialFeaturePlot(
+    combined_samples, 
+    features = gene, 
+    images = "slice4", 
+    slot = "data", alpha = c(0.1, 1)) +
+    ggtitle(gene) +
+    theme(legend.position = "none")
+})
+
+predicted_plots <- lapply(genes, function(gene) {
+  DefaultAssay(combined_samples) <- "predicted_RNA"
+  SpatialFeaturePlot(
+    combined_samples, 
+    features = gene, 
+    images = "slice4", 
+    slot = "data", 
+    alpha = c(0.1, 1)) +
+    ggtitle(gene) +
+    theme(legend.position = "none")
+})
+
+# --- Extract a single shared legend from one plot ---
+DefaultAssay(combined_samples) <- "Spatial"
+legend_plot <- SpatialFeaturePlot(
+  combined_samples, 
+  features = genes[1], 
+  images = "slice4", 
+  slot = "data", 
+  alpha = c(0.1, 1)) +
+  theme(
+    legend.position  = "right",
+    legend.title     = element_text(size = 11, face = "bold"),
+    legend.text      = element_text(size = 10),
+    legend.key.height = unit(1.2, "cm")
+  ) +
+  labs(fill = "Expression")
+
+shared_legend <- cowplot::get_legend(legend_plot)
+
+# --- Assemble rows ---
+top_row    <- wrap_plots(actual_plots,    nrow = 1)
+bottom_row <- wrap_plots(predicted_plots, nrow = 1)
+
+# --- Row labels (left-hand side) ---
+top_label    <- ggplot() + 
+  annotate("text", x = 0.5, y = 0.5, label = "Actual Expression",    
+           angle = 90, size = 5, fontface = "bold", vjust = 0.5) +
+  theme_void()
+
+bottom_label <- ggplot() + 
+  annotate("text", x = 0.5, y = 0.5, label = "Predicted Expression", 
+           angle = 90, size = 5, fontface = "bold", vjust = 0.5) +
+  theme_void()
+
+# --- Separator line ---
+separator <- ggplot() +
+  geom_hline(yintercept = 0.5, linewidth = 1.2, colour = "grey30") +
+  theme_void() +
+  ylim(0, 1)
+
+# --- Final assembly ---
+#   col 1 = row labels (narrow), col 2 = plots (wide), col 3 = shared legend (narrow)
+p_13_predicted_expression <- (
+  (top_label    | top_row)    +  plot_layout(widths = c(0.04, 1))
+) /
+  separator /
+(
+  (bottom_label | bottom_row) + plot_layout(widths = c(0.04, 1))
+) /
+  (plot_spacer() | wrap_elements(shared_legend)) +
+  plot_layout(heights = c(1, 0.02, 1, 0.15)) +
+  plot_annotation(
+    title    = "Spatial vs Predicted Gene Expression — Visium Slice 4",
+    theme    = theme(plot.title = element_text(size = 14, face = "bold", hjust = 0.5))
+  )
+p_13_predicted_expression
+ggsave("p13_Donors_predicted_expression.png", plot = p_13_predicted_expression, width = 20, height = 12, dpi = 300, units = "in")
+```
+
+This plots shows a clear overall tendency in expression being overvalued in the predicted expression. 
+
+## Cell type 
+### Spatial plot of the predicted cell types on slice 4
+```{r}
+Seurat::DefaultAssay(combined_samples) <- "integrated"
+
+# SpatialDimPlot — right panel, no legend, no title
+pl2 <- Seurat::SpatialDimPlot(
+    combined_samples,
+    group.by = "predicted.id",
+    images   = "slice4",
+    label    = TRUE,
+    repel    = TRUE,
+    label.size = 5
+  ) +
+  labs(
+    title    = "Predicted cell types — p13 Donor",
+    subtitle = "p13 Donor — slice4",
+    x        = NULL,
+    y        = NULL,
+    colour   = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 18),
+    plot.subtitle    = element_text(colour = "grey40", size = 15),
+    panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+    legend.position  = "bottom",
+    legend.text      = element_text(size = 9)
+  ) + NoLegend() + guides(colour = guide_legend(override.aes = list(size = 3), ncol = 3))
+
+# Combine
+pl2
+ggsave("p13_Donor_dim_cell_types.png", plot = pl2, width = 8, height = 8, dpi = 300, units = "in")
+```
+
+### Histogram and box plot over the predicted.id.score for the different cell types. The plot below is an updated version, made with gemini
+```{r}
+# Extract data
+plot_data <- data.frame(score = combined_samples@meta.data$predicted.id.score)
+
+# 1. Horizontal boxplot (top)
+predict_id_box <- ggplot(plot_data, aes(x = score, y = "")) +
+  geom_boxplot(
+    fill          = "burlywood1",
+    colour        = "black",
+    outlier.size  = 0.8,
+    outlier.alpha = 0.4,
+    linewidth     = 0.4,
+    width         = 0.5
+  ) +
+  geom_vline(
+    xintercept = median(plot_data$score, na.rm = TRUE),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  scale_x_continuous(limits = c(0.2, 1), breaks = seq(0, 1, 0.2)) +
+  labs(
+    title    = "Prediction score distribution",
+    subtitle = "p13 Donor",
+    x        = NULL,
+    y        = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 20),
+    plot.subtitle    = element_text(colour = "grey40", size = 15),
+    panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3),
+    axis.text.y      = element_blank(),
+    axis.ticks.y     = element_blank()
+  )
+
+# 2. Histogram (bottom)
+predict_id_hist <- ggplot(plot_data, aes(x = score)) +
+  geom_histogram(
+    bins     = 50,
+    fill     = RColorBrewer::brewer.pal(3, "Set2")[1],
+    colour   = "black",
+    alpha    = 0.85
+  ) +
+  geom_vline(
+    xintercept = median(plot_data$score, na.rm = TRUE),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  labs(
+    title    = NULL,
+    subtitle = NULL,
+    x        = "Prediction score",
+    y        = "Frequency"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    panel.grid.major.y = element_line(colour = "black", linewidth = 0.3)
+  )
+
+# Combine vertically
+predict_id_box / predict_id_hist +
+  plot_layout(heights = c(1, 3))
+collected <- predict_id_box / predict_id_hist + plot_layout(heights = c(1, 3))
+ggsave("p13_Donor_dim_prediction_scores.png", plot = collected, width = 8, height = 5, dpi = 300, units = "in")
+```
+
+### Plot over the predicted ID of cell types in terms of how confident they are 
+```{r}
+Seurat::DefaultAssay(combined_samples) <- "predicted_RNA"
+
+p13_Donor_prediction_scores <- Seurat::SpatialFeaturePlot(
+    combined_samples,
+    features = "predicted.id.score",
+    images   = "slice4",
+    alpha    = c(0.1, 1)
+  ) +
+  labs(
+    title    = "Predicted id score — p13 Donor",
+    subtitle = "p13 Donor - slice4"
+  ) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 18),
+    plot.subtitle = element_text(colour = "grey40", size = 14),
+    legend.text   = element_text(size = 14),
+    legend.title  = element_text(size = 12)
+  )
+
+ggsave("p13_Donor_dim_prediction_scores.png", plot = p13_Donor_prediction_scores, width = 7, height = 8, dpi = 300, units = "in")
+```
+
+
+## Anchoring 
+
+### Histogram and boxplot of anchor scores
+
+```{r}
+# Extract anchor scores
+plot_data <- data.frame(score = transfer_anchors@anchors[, 3])
+
+# 1. Horizontal boxplot (top)
+anchor_box <- ggplot(plot_data, aes(x = score, y = "")) +
+  geom_boxplot(
+    fill          = "burlywood1",
+    colour        = "black",
+    outlier.size  = 0.8,
+    outlier.alpha = 0.4,
+    linewidth     = 0.4,
+    width         = 0.5
+  ) +
+  geom_vline(
+    xintercept = median(plot_data$score, na.rm = TRUE),
+    linetype   = "dashed",
+    colour     = "black",
+    linewidth  = 0.4
+  ) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(
+    title    = "Anchor score distribution",
+    subtitle = "p13 Donor",
+    x        = NULL,
+    y        = NULL
+  ) +
+  theme_classic(base_size = 10) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 18),
+    plot.subtitle      = element_text(colour = "grey40", size = 14),
+    axis.text.x        = element_text(size = 18),
+    axis.title.x       = element_text(size = 20),
+    panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3),
+    axis.text.y        = element_blank(),
+    axis.ticks.y       = element_blank()
+  )
+
+# 2. Histogram (bottom)
+anchor_hist <- ggplot(plot_data, aes(x = score)) +
+  geom_histogram(
+    bins   = 30,
+    fill   = "cornflowerblue",
+    colour = "black",
+    alpha  = 0.85
+  ) +
+  geom_vline(
+    xintercept = median(plot_data$score, na.rm = TRUE),
+    linetype   = "dashed",
+    colour     = "black",
+    linewidth  = 0.4
+  ) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(
+    title    = NULL,
+    subtitle = NULL,
+    x        = "Anchor score",
+    y        = "Frequency"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text          = element_text(size = 13),
+    axis.title         = element_text(size = 14),
+    panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3)
+  )
+
+# Combine vertically
+plt7 <- anchor_box / anchor_hist +
+  plot_layout(heights = c(1, 3))
+ggsave("p13_Donor_anchor_score_overview.png", plot = plt7, width = 8, height = 5, dpi = 300, units = "in")
+```
+
+---
+
+## This shows the corrosponding spatial and multiome barcodes and anchor score next to each other.
+For much of the downstream analysis, it was made really easy by making a subset of the anchor object with just a dataframe. 
+```{r}
+# Get the actual barcode vectors
+reference_barcodes <- base::colnames(reference[["RNA"]])
+spatial_barcodes <- base::colnames(combined_samples[["integrated"]])
+
+# Decode the anchor table
+anchor_df <- base::data.frame(
+  multiome_barcode = reference_barcodes[transfer_anchors@anchors[,1]],
+  spatial_barcode = spatial_barcodes[transfer_anchors@anchors[,2]],
+  score = transfer_anchors@anchors[,3]
+)
+
+utils::head(anchor_df)
+```
+
+### Overview of how different cell types get anchored, so you can see what types of cell gets anchored best. 
+```{r}
+anchor_df$cell_type <- reference@meta.data[anchor_df$multiome_barcode, "predicted.id"]  # transfer the cell types onto the anchor_df dataframe, Be sure that they are the same. This transfer of data, was done with gemini. I am not exactly sure about the syntax, but i see that the dataframe that gets created is correct. 
+
+score_summary_matrix <- tapply(anchor_df$score, anchor_df$cell_type, summary)
+```
+It can be seen that there is a very big difference between the cells 
+
+```{r}
+score_summary_matrix
+```
+
+
+### This is a boxplot of the above sumarry, showing the anchors scores across the predicted cell types, but also together with the predicted.id.score 
+```{r}
+
+# Shared theme additions for large text
+large_axis_theme <- theme(
+  plot.title         = element_text(face = "bold", size = 15),
+  plot.subtitle      = element_text(colour = "grey40", size = 12),
+  axis.text.x        = element_text(angle = 45, hjust = 1, size = 12),
+  axis.text.y        = element_text(size = 12),
+  axis.title         = element_text(size = 12),
+  panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3)
+)
+
+plot_data <- data.frame(
+  score = combined_samples@meta.data$predicted.id.score,
+  id    = combined_samples@meta.data$predicted.id
+)
+
+p1 <- ggplot(plot_data, aes(x = id, y = score, fill = id)) +
+  geom_boxplot(
+    colour        = "grey40",
+    outlier.size  = 0.8,
+    outlier.alpha = 0.4,
+    linewidth     = 0.4,
+    width         = 0.6, 
+    fill = "coral"
+  ) +
+  geom_hline(
+    yintercept = median(plot_data$score, na.rm = TRUE),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(
+    title    = "Distribution of prediction scores by cell type",
+    subtitle = "p13 Donor",
+    y        = "Prediction score", 
+    x = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "none") +
+  large_axis_theme
+
+p2 <- ggplot(anchor_df, aes(x = cell_type,  y = score, fill = cell_type)) +
+  geom_boxplot(
+    colour        = "grey40",
+    outlier.size  = 0.8,
+    outlier.alpha = 0.4,
+    linewidth     = 0.4,
+    width         = 0.6, 
+    fill = "cornflowerblue"
+  ) +
+  geom_hline(
+    yintercept = median(anchor_df$score, na.rm = TRUE),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(
+    title    = "Distribution of anchor scores by cell type",
+    subtitle = "p13 Donor",
+    y        = "Anchor score", 
+    x = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(legend.position = "none") +
+  large_axis_theme
+
+# Combine and save
+p3 <- p1 / p2
+
+ggsave(
+  "p13_Donor_comparison_box_plot_cell_anchor.png",
+  plot   = p3,
+  width  = 8,
+  height = 8,
+  dpi    = 300,
+  units  = "in"
+)
+```
+
+### This gives a SpatialDimPlot that gives the best anchor, number of anchors and the Mean anchor score.
+This was tricky to make, do to the fact that you had to make a kind of new "combined_samples" where it was only the best and the count of anchores that was plotted onto the data again. This is because we need to preserve the barcodes and the locations of the visium data. 
+```{r}
+# For each spatial spot, find its highest scoring anchor
+best_anchor_per_spot <- anchor_df %>%
+  dplyr::group_by(spatial_barcode) %>%
+  dplyr::slice_max(score, n = 1) %>%
+  dplyr::ungroup()
+
+# Add to metadata
+combined_samples$best_anchor_score    <- NA
+combined_samples$best_anchor_celltype <- NA
+
+combined_samples$best_anchor_score[
+  base::match(best_anchor_per_spot$spatial_barcode, base::colnames(combined_samples))
+] <- best_anchor_per_spot$score
+
+combined_samples$best_anchor_celltype[
+  base::match(best_anchor_per_spot$spatial_barcode, base::colnames(combined_samples))
+] <- best_anchor_per_spot$cell_type
+
+# Plot confidence of the best anchor on the slide
+
+
+anchor_counts <- anchor_df %>%
+  dplyr::group_by(spatial_barcode) %>%
+  dplyr::summarise(n_anchors = n(), mean_score = mean(score))
+
+combined_samples$n_anchors  <- 0
+combined_samples$mean_anchor_score <- NA
+
+idx <- base::match(anchor_counts$spatial_barcode, colnames(combined_samples))
+combined_samples$n_anchors[idx]          <- anchor_counts$n_anchors
+combined_samples$mean_anchor_score[idx]  <- anchor_counts$mean_score
+
+p1 <- Seurat::SpatialFeaturePlot(
+  combined_samples,
+  features = "best_anchor_score",
+  images   = "slice4", 
+  alpha = c(0.1, 1)
+)
+
+p2 <- Seurat::SpatialFeaturePlot(
+  combined_samples, 
+  features = "n_anchors", 
+  images = "slice4", 
+  alpha = c(0.1, 1)
+) 
+
+p3 <- Seurat::SpatialFeaturePlot(
+  combined_samples, 
+  features = "mean_anchor_score", 
+  images = "slice4", 
+  alpha = c(0.1, 1)
+)
+anchor_three_stats <- (p1 | p2) / p3
+ggsave("anchor_three_stats.png", plot = anchor_three_stats,
+       width = 16, height = 16, dpi = 300, units = "in")
+```
+
+```{r}
+anchor_three_stats
+```
+
+## Interest in a specific barcode. 
+```{r}
+# For a specific spot
+spot_of_interest <- "AGAACCCAGCGTGACA-1_1" #Replace with another barcode if necesarry
+
+anchor_df %>%
+  dplyr::filter(spatial_barcode == spot_of_interest) %>%
+  dplyr::arrange(dplyr::desc(score)) %>%
+  dplyr::select(cell_type, multiome_barcode, score)
+```
+
+## Mapping score
+
+```{r}
+mapping_scores <- Seurat::MappingScore(
+  anchors        = transfer_anchors,
+  combined.object = transfer_anchors@object.list[[1]],  # merged obj stored internally
+  query.neighbors = transfer_anchors@neighbors[["query"]], 
+  ndim   = 30,
+  verbose = TRUE
+)
+
+combined_samples$mapping.score <- mapping_scores
+```
+
+```{r}
+p1 <- Seurat::SpatialFeaturePlot(
+    combined_samples,
+    features = "mapping.score",
+    images   = "slice4",
+    alpha    = c(0.1, 1)
+  ) +
+  labs(
+    title    = "Mapping score — p13 Donor",
+    subtitle = "p13 Donor — slice4"
+  ) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 20),
+    plot.subtitle = element_text(colour = "grey40", size = 15),
+    legend.position = "right",
+    legend.text   = element_text(size = 12),
+    legend.title  = element_text(size = 14)
+  ) 
+ggsave(
+  "p13_Donor_dimplot_mapping_scores.png",
+  plot   = p1,
+  width  = 8,
+  height = 8,
+  dpi    = 300,
+  units  = "in"
+)
+```
+
+
+```{r}
+plot_df <- combined_samples@meta.data %>%
+  select(mapping.score, predicted.id) %>%
+  filter(!is.na(mapping.score)) %>%
+  mutate(predicted.id = reorder(predicted.id, mapping.score, FUN = median))
+
+p5 <- ggplot(plot_df, aes(x = predicted.id, y = mapping.score, fill = predicted.id)) +
+  geom_boxplot(
+    outlier.size  = 0.8,
+    outlier.alpha = 0.4,
+    linewidth     = 0.4,
+    width         = 0.6
+  ) +
+  geom_hline(
+    yintercept = median(plot_df$mapping.score),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.1)) +
+  labs(
+    title    = "Donor 13 Mapping score by cell type",
+    subtitle = "Dashed line = overall median",
+    x        = NULL,
+    y        = "Mapping score"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.x      = element_text(angle = 45, hjust = 1, size = 18),
+    axis.text.y = element_text(size = 18),
+    legend.position  = "none",
+    plot.title       = element_text(face = "bold", size = 22),
+    plot.subtitle    = element_text(colour = "grey40", size = 18),
+    panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3)
+  )
+
+ggsave("p13_Donor_mapping_scores_boxplot.png", plot = p5,
+       width = 9, height = 9, dpi = 300, units = "in")
+```
+
+
+```{r}
+# Build mapping score dataframe — one row per spot
+mapping_df <- data.frame(
+  spatial_barcode = colnames(combined_samples),
+  mapping.score   = combined_samples@meta.data$mapping.score
+)
+
+head(mapping_df)
+
+# Specific spot
+spot_of_interest <- "GACCAGGTCATTCATA-1_3"
+
+mapping_df %>%
+  dplyr::filter(spatial_barcode == spot_of_interest) %>%
+  dplyr::select(spatial_barcode, mapping.score)
+```
+
+
+```{r}
+mapping_df %>%
+  dplyr::filter(spatial_barcode == spot_of_interest) %>%
+  dplyr::mutate(
+    percentile = round(
+      mean(mapping_df$mapping.score <= mapping.score, na.rm = TRUE) * 100, 
+      1
+    ),
+    global_median = median(mapping_df$mapping.score, na.rm = TRUE)
+  ) %>%
+  dplyr::select(spatial_barcode, mapping.score, percentile, global_median)
+```
+
+
+```{r}
+utils::sessionInfo()
+```
+
+
+### filtering the mapping score
+%>%
+  dplyr::filter(mapping.score > 0.5)
+
+```{r}
+# Step 1: Build mapping score dataframe and filter spots above threshold
+mapping_df <- data.frame(
+  spatial_barcode = colnames(combined_samples),
+  mapping.score   = combined_samples@meta.data$mapping.score
+) %>%
+  dplyr::filter(mapping.score > 0.5)
+
+cat("Spots with mapping score > 0.5:", nrow(mapping_df), "\n")
+
+# Step 2: Build anchor dataframe
+reference_barcodes <- base::colnames(reference[["RNA"]])
+spatial_barcodes   <- base::colnames(combined_samples[["Spatial"]])
+
+anchor_df <- base::data.frame(
+  cell_type        = reference@meta.data$predicted.id[transfer_anchors@anchors[, 1]],
+  multiome_barcode = reference_barcodes[transfer_anchors@anchors[, 1]],
+  spatial_barcode  = spatial_barcodes[transfer_anchors@anchors[, 2]],
+  anchor.score     = transfer_anchors@anchors[, 3]
+)
+
+# Step 3: Join
+combined_df <- anchor_df %>%
+  dplyr::inner_join(mapping_df, by = "spatial_barcode") %>%
+  dplyr::arrange(dplyr::desc(mapping.score), dplyr::desc(anchor.score)) %>%
+  dplyr::select(
+    cell_type,
+    multiome_barcode,
+    spatial_barcode,
+    anchor.score,
+    mapping.score
+  )
+
+cat("Anchor pairs with mapping score > 0.5:", nrow(combined_df), "\n")
+cat("Unique spatial barcodes matched:       ", dplyr::n_distinct(combined_df$spatial_barcode), "\n")
+cat("Unique multiome barcodes matched:      ", dplyr::n_distinct(combined_df$multiome_barcode), "\n\n")
+
+head(combined_df, 20)
+```
+
+
+```{r}
+p28 <- ggplot(combined_df, aes(x = anchor.score, y = mapping.score, colour = cell_type)) +
+  geom_point(alpha = 0.4, size = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.5) +
+  facet_wrap(~ cell_type) +
+  labs(title = "Anchor score vs mapping score by cell type",
+       subtitle = "Each point is one anchor pair",
+       x = "Anchor score", y = "Mapping score") +
+  theme_classic(base_size = 12) +
+  theme(plot.title = element_text(size = 16),
+        plot.subtitle = element_text(colour = "grey40", size = 12),
+        legend.position = "none")
+ggsave("anchor_score_vs_cell_type_mapping.png", plot = p28,
+       width = 8, height = 5, dpi = 300, units = "in")
+```
+
+
+# GOOOOOLLDDDDDD
+```{r}
+# Build summary per cell type from spatial metadata
+spot_summary <- combined_samples@meta.data %>%
+  dplyr::group_by(predicted.id) %>%
+  dplyr::summarise(
+    n_spots    = n(),
+    mean_score = mean(mapping.score, na.rm = TRUE),
+    sd_score   = sd(mapping.score, na.rm = TRUE),
+    se_score   = sd_score / sqrt(n_spots)
+  ) %>%
+  dplyr::rename(cell_type = predicted.id) %>%
+  dplyr::mutate(cell_type = reorder(cell_type, n_spots))
+
+# Left panel — spot count per cell type
+p1 <- ggplot(spot_summary, aes(x = cell_type, y = n_spots, fill = cell_type)) +
+  geom_col(width = 0.7, alpha = 0.85) +
+  geom_hline(
+    yintercept = median(spot_summary$n_spots),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  coord_flip() +
+  labs(
+    title    = "Visium spots and prediction score by cell type",
+    subtitle = "Donor p13",
+    x        = NULL,
+    y        = "Number of Visium spots"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 20),
+    plot.subtitle      = element_text(colour = "grey40", size = 15),
+    axis.text          = element_text(size = 11),
+    axis.title         = element_text(size = 13),
+    legend.position    = "none",
+    panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3)
+  )
+
+# Right panel — mean predicted.id.score per cell type, same ordering
+p2 <- ggplot(spot_summary, aes(x = cell_type, y = mean_score, fill = cell_type)) +
+  geom_col(width = 0.7, alpha = 0.85) +
+  geom_errorbar(
+    aes(ymin = mean_score - se_score,
+        ymax = mean_score + se_score),
+    width     = 0.25,
+    linewidth = 0.4,
+    colour    = "grey40"
+  ) +
+  geom_hline(
+    yintercept = median(spot_summary$mean_score),
+    linetype   = "dashed",
+    colour     = "grey40",
+    linewidth  = 0.4
+  ) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  coord_flip() +
+  labs(
+    title    = NULL,
+    subtitle = NULL,
+    x        = NULL,
+    y        = "Mean prediction score (± SE)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.y        = element_blank(),
+    axis.ticks.y       = element_blank(),
+    axis.text.x        = element_text(size = 11),
+    axis.title         = element_text(size = 13),
+    legend.position    = "none",
+    panel.grid.major.x = element_line(colour = "grey92", linewidth = 0.3)
+  )
+
+# Combine
+p3 <- p1 + p2 +
+  plot_layout(widths = c(1.4, 1))
+ggsave("p13_mapping_score_compared_to_cell_type_count.png", plot = p3,
+       width = 8, height = 6, dpi = 300, units = "in")
+```

@@ -1,0 +1,309 @@
+Everthing in this document follows standard procedure from the Seurat Vignettes unless specified otherways. The same goes for the defaults in arguments. 
+
+# Data Setup
+## Data Loading
+```{r}
+library(Seurat)
+library(Signac)
+library(dplyr)
+options(future.globals.maxSize = 50 * 1024^3)
+library(patchwork)
+library(cowplot)
+library(ggplot2)
+library(reticulate)
+library(harmony)
+```
+
+## Data loading
+I have chosen to load all files at once, since they are relatively small in size, and then it will be easier to integrate them
+```{r}
+Pla_Camb <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/Pla_Camb9518737/", #To define data directory
+  filename = "filtered_feature_bc_matrix.h5", #Leading to correct feature_bc_matrix.h5
+  slice = "slice1", #Setting the "slice" to slice1, since we have no other slices. Correcting naming of slice is required
+)
+Pla_HDBR <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/Pla_HDBR9518710/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice2", 
+)
+WS_64 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101764/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice3", 
+)
+WS_65 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101765/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice4", 
+)
+WS_66 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101766/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice5", 
+)
+WS_67 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101767/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice6", 
+)
+WS_69 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101769/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice7", 
+)
+WS_70 <- Seurat::Load10X_Spatial(
+  data.dir = "./data/space_ranger_output/Files/WS_PLA_S9101770/", 
+  filename = "filtered_feature_bc_matrix.h5", 
+  slice = "slice8", 
+)
+# Loading the multiome reference as a Seurat Object
+reference <- base::readRDS("./data/labels_multi.rds") 
+```
+
+# Pre-processing
+## Normalizing data and finding variable features
+I was easier to make a function for the pre-processing in order to change simple things, when i wanted to "re pre-process" everything 
+```{r}
+pre_processing <- function(x){
+
+x <- NormalizeData(
+  x,
+  normalization.method = "LogNormalize",
+  scale.factor = 10000, # This is a default scaling factor, but i am not really sure if i should change it to something else. 
+  verbose = FALSE
+)
+
+x <- FindVariableFeatures(
+  x,
+  selection.method = "vst",
+  loess.span = 0.3, # Controls how locally the mean-variance curve is fit across genes. Chosen as a good middle ground between the global and local fitting. 
+  clip.max = "auto", # Auto is chosen, rather than a specific value
+  num.bin = 20,
+  binning.method = "equal_width",
+  verbose = FALSE,
+  nfeatures = 2000 # 2000 Features are specifically chosen, both beacause, that is the amount of features used in the Stuart et al. article and more genes seem better in integration, since we want as many anchoring points as possible, for the best integration. Furthermore, it is always possible to filter out non important anchors later, rather than "not giving them a chance". 
+)
+}
+```
+
+
+Doing pre-processing on all the data at once
+```{r}
+Pla_Camb <- pre_processing(Pla_Camb)
+Pla_HDBR <- pre_processing(Pla_HDBR)
+WS_64 <- pre_processing(WS_64)
+WS_65 <- pre_processing(WS_65)
+WS_66 <- pre_processing(WS_66)
+WS_67 <- pre_processing(WS_67)
+WS_69 <- pre_processing(WS_69)
+WS_70 <- pre_processing(WS_70)
+```
+
+
+# Integration
+## Batch integration
+It is very usefull for all the visium samples to be integrated with eachother, so it's easier to compare to the reference, when doing the second integration. 
+
+```{r}
+integration_features <- SelectIntegrationFeatures(
+  object.list = c(
+    Pla_Camb, 
+    Pla_HDBR, 
+    WS_64, 
+    WS_65, 
+    WS_66, 
+    WS_67, 
+    WS_69, 
+    WS_70
+    ),
+  nfeatures = 2000, # 2000 was chosen since that is also what they did in Stuart 2019
+  assay = c(
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial"),
+  verbose = TRUE,
+)
+```
+
+Anchoring:
+```{r}
+integration_anchors <- FindIntegrationAnchors(
+  object.list = c(
+    Pla_Camb, 
+    Pla_HDBR, 
+    WS_64, 
+    WS_65, 
+    WS_66, 
+    WS_67, 
+    WS_69, 
+    WS_70
+    ),
+  assay = c(
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial", 
+    "Spatial"),
+  reference = NULL, # Non of the samples should be treated as the reference, since they should all weigh the same in the integration 
+  anchor.features = integration_features, # The same amount of features in the integration anchors were picked, as in the variable features. 
+  scale = TRUE, # This should only be set to false, if previous scaling was already done, which it was not. 
+  normalization.method = "LogNormalize",
+  sct.clip.range = NULL,
+  reduction = "cca",
+  l2.norm = TRUE, # After CCA projection, each cell's embedding vector is L2-normalised scaled so that all vectors have length 1. Need a proper source for this. 
+  dims = 1:30,  
+  k.anchor = 5, 
+  k.filter = 200,
+  k.score = 30,
+  max.features = 200,
+  nn.method = "annoy",
+  n.trees = 50,
+  eps = 0, 
+  verbose = TRUE #Verbose is chosen, so i can see the progress :)
+)
+```
+
+```{r}
+combined_samples <- IntegrateData(
+  integration_anchors,
+  new.assay.name = "integrated",
+  normalization.method = "LogNormalize",
+  dims = 1:30,
+  k.weight = 100,
+  weight.reduction = NULL,
+  sd.weight = 1,
+  sample.tree = NULL, # This could be specified, by merging the same donors first, but i have decided not to change the default, because Seurat orders them based on the similarity between the slides. 
+  preserve.order = FALSE,
+  eps = 0,
+  verbose = TRUE
+)
+```
+
+
+```{r}
+# Identify anchors
+transfer.anchors <- FindTransferAnchors(
+  reference = reference, 
+  query = combined_samples, 
+  features = VariableFeatures(object = combined_samples),
+  reference.assay = "RNA", 
+  query.assay = "Spatial", 
+  reduction = "cca"
+)
+```
+
+```{r}
+# note that we restrict the imputation to variable genes from scRNA-seq, but could impute the
+# full transcriptome if we wanted to
+genes.use <- VariableFeatures(reference)
+refdata <- GetAssayData(reference, assay = "RNA", layer = "data")[genes.use, ]
+
+# refdata (input) contains a scRNA-seq expression matrix for the scRNA-seq cells.  imputation
+# (output) will contain an imputed scRNA-seq matrix for each of the ATAC cells
+imputation <- TransferData(
+  anchorset = transfer.anchors, 
+  refdata = refdata, 
+  weight.reduction = "cca",
+  dims = 1:30
+)
+
+combined_samples[["RNA"]] <- imputation
+
+coembed <- merge(
+  x = reference, 
+  y = combined_samples, 
+  add.cell.ids = c("reference", "combined")
+)
+
+# Finally, we run PCA and UMAP on this combined object, to visualize the co-embedding of both
+# datasets
+coembed[["new_origin"]] <- sub("_.*", "", rownames(coembed@meta.data))
+coembed <- ScaleData(coembed, features = genes.use, do.scale = FALSE, verbos = FALSE)
+coembed <- RunPCA(coembed, features = genes.use, verbose = FALSE)
+coembed <- RunUMAP(coembed, dims = 1:30, verbose = FALSE)
+
+DimPlot(
+  coembed, 
+  group.by = c("new_origin", "predicted.id"),
+  label = TRUE
+)
+```
+
+
+```{r}
+# Remove the problematic RNA assay
+DefaultAssay(coembed) <- "integrated"
+coembed[["RNA"]] <- NULL
+
+# Check it is gone
+Assays(coembed)
+
+# Re-merge the two objects cleanly
+coembed <- merge(
+  x = reference,
+  y = combined_samples,
+  add.cell.ids = c("reference", "combined"),
+  merge.data   = TRUE    # ← merges the data layers properly
+)
+
+# Verify clean layer state
+Layers(coembed[["RNA"]])
+# Should now show only: "counts"  "data"
+```
+
+
+
+```{r}
+# In Seurat v5 the merged object has split layers automatically
+# You just need to tell IntegrateLayers which variable separates the batches
+
+# First check your layers are split correctly
+coembed[["RNA"]]  # should show separate layers for reference and combined
+
+coembed[["new_origin"]] <- sub("_.*", "", rownames(coembed@meta.data))
+
+# If not, split them manually
+coembed[["RNA"]] <- split(coembed[["RNA"]], f = coembed$new_origin)
+
+# Run PCA before integration
+coembed <- ScaleData(coembed, features = genes.use, do.scale = FALSE)
+coembed <- RunPCA(coembed, features = genes.use, verbose = FALSE)
+
+# NOW correct for the technology difference
+# Start with Harmony since it is already in your library
+coembed <- IntegrateLayers(
+  object        = coembed,
+  method        = HarmonyIntegration,
+  orig.reduction = "pca",
+  new.reduction  = "harmony",
+  group.by       = "new_origin",  # this is your batch variable
+  verbose        = TRUE
+)
+
+# Use the corrected reduction for UMAP
+coembed <- RunUMAP(coembed, 
+  reduction = "harmony",   # ← use harmony not pca
+  dims = 1:30, 
+  verbose = FALSE
+)
+```
+
+```{r}
+p1 <- DimPlot(coembed, 
+  group.by = c("new_origin", "predicted.id"),
+  label = TRUE
+)
+ggsave("coembed.png", plot = p1,
+       width = 8, height = 5, dpi = 300, units = "in")
+```
+
+
